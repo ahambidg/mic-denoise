@@ -22,7 +22,7 @@ instead (see below). Added delay is roughly 40–60 ms.
    `VBCABLE_Setup_x64.exe` as administrator, then reboot.
 3. **This tool**:
    ```
-   git clone <this repo> mic-denoise
+   git clone https://github.com/ahambidg/mic-denoise.git
    cd mic-denoise
    pip install -r requirements.txt
    ```
