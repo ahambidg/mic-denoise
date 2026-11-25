@@ -1,0 +1,94 @@
+# mic-denoise
+
+Free, local noise suppression for your Teams mic on Windows, aimed at noisy open offices.
+It runs DeepFilterNet3 (a neural speech-enhancement model) and then a **voice gate** that
+mutes speech quieter than yours. Your mic is at your mouth; colleagues on their own calls
+are a few metres away, so after denoising there is usually a clear level gap between them.
+
+```
+AirPods mic ──► DeepFilterNet3 ──► voice gate ──► VB-Cable "CABLE Input" ──► Teams mic = "CABLE Output"
+(16 kHz, Windows    (removes non-     (mutes other
+ upsamples to 48k)   speech noise)     people's voices)
+```
+
+CPU use is about 2 ms per 10 ms of audio on one core. Added delay is roughly 40–60 ms.
+
+## One-time setup (Windows)
+
+1. **Python 3.12**: install from python.org (tick *Add python.exe to PATH*) or
+   `winget install Python.Python.3.12`.
+2. **VB-Cable** (free): download from <https://vb-audio.com/Cable/>, extract, run
+   `VBCABLE_Setup_x64.exe` as administrator, then reboot.
+3. **This tool**:
+   ```
+   git clone <this repo> mic-denoise
+   cd mic-denoise
+   pip install -r requirements.txt
+   ```
+   The first run downloads the 16 MB model from Hugging Face and checks its SHA-256.
+   If the proxy blocks that, open the URL the error message prints in a browser and save
+   the file where it says.
+
+## Use
+
+```
+python mic_denoise.py list                                  # find your device names
+python mic_denoise.py --input "AirPods" test                # record 10 s, hear raw vs cleaned
+python mic_denoise.py calibrate                             # sets the voice-gate threshold
+python mic_denoise.py run                                   # or double-click run.bat
+```
+
+Settings you pass (`--input`, `--output`, `--atten-lim`, …) are saved to `config.json`,
+so after the first time `run` needs no arguments.
+
+**In Teams**, under Settings > Devices:
+- **Microphone**: `CABLE Output (VB-Audio Virtual Cable)`
+- **Speaker**: the AirPods *Hands-Free* / *Headset* device. While the tool has the AirPods
+  mic open, Windows keeps the AirPods in hands-free mode, and the stereo endpoint goes silent.
+- Noise suppression: try it both on and off. It usually doesn't hurt.
+
+### Keys while running
+| key | action |
+|---|---|
+| `b` | bypass (hear the difference: colleagues will hear your raw mic) |
+| `g` | voice gate on/off |
+| `[` / `]` | gate threshold down/up 2 dB (lower = opens more easily) |
+| `s` | save current settings |
+| `q` | quit |
+
+The status line shows the input and output levels, whether the gate is open, the buffer
+size, and how long the model takes per 10 ms of audio.
+
+### Hearing yourself
+`--monitor "AirPods"` also plays the cleaned signal into your AirPods. Use it briefly to
+check how you sound; leave it off on calls (`--no-monitor`).
+
+## Tuning
+
+- **Calibrate in the real situation**: run `calibrate` while colleagues nearby are on calls.
+  It reports the level gap between them and you. 10 dB or more works well; under 6 dB the
+  gate can't separate you reliably.
+- **Your first word gets cut off** → press `[` a couple of times, or raise `gate_hold_ms`
+  in `config.json`.
+- **Colleagues still leak through between your sentences** → press `]`.
+- **You sound processed or underwater** → `--atten-lim 15` caps noise reduction at 15 dB,
+  which leaves a little room tone and sounds more natural.
+- **AirPods mic or laptop mic?** The AirPods mic is closer to your mouth, so the gate works
+  better with it, but Bluetooth limits it to 16 kHz. The laptop mic records full 48 kHz
+  and keeps the AirPods in high-quality listening mode, but sits further away. Try both
+  with `test`.
+
+## Limits
+
+- The gate works on level, not on who is speaking. A colleague leaning over your desk is
+  as loud as you and will get through, and while you talk, the people behind you are only
+  reduced by DeepFilterNet, not removed.
+- Close the tool when you're not on a call: holding the AirPods mic open keeps them in
+  lower-quality hands-free mode.
+
+## Credits
+
+- Model: DeepFilterNet3 by Hendrik Schröter (MIT/Apache-2.0),
+  <https://github.com/Rikorose/DeepFilterNet>
+- Streaming ONNX export: torchDF by grazder, <https://github.com/grazder/DeepFilterNet/tree/torchDF_main/torchDF>
+- Hosted model file: <https://huggingface.co/kimtos-labs/denoiser-dfn3> (Apache-2.0)
