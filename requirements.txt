@@ -1,3 +1,6 @@
 numpy>=1.26
 onnxruntime>=1.18
 sounddevice>=0.5
+# for --device ov-cpu / gpu / npu
+openvino>=2025.0
+onnx>=1.16

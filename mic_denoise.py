@@ -12,6 +12,7 @@ Commands:
     list                     show audio devices
     test                     record a few seconds, play back raw then cleaned
     calibrate                measure the office vs your voice and set the gate threshold
+    bench                    time the model on cpu / OpenVINO cpu / gpu / npu
     run                      the real-time denoiser
     file IN.wav OUT.wav      clean a 48 kHz 16-bit WAV file
 
@@ -50,6 +51,7 @@ DEFAULTS = {
     "output": "CABLE Input",    # substring of the virtual cable's playback device
     "monitor": None,            # optional device to also hear yourself on
     "atten_lim_db": 0.0,        # 0 = remove as much noise as possible; 12-20 sounds more natural
+    "device": "cpu",            # cpu | ov-cpu | gpu | npu  (see `bench`)
     "gate": True,
     "gate_threshold_db": -45.0, # set by `calibrate`
     "gate_floor_db": -40.0,     # how far the gate turns down when closed
@@ -103,11 +105,54 @@ def dbfs(x: np.ndarray) -> float:
     return 10.0 * np.log10(float(np.mean(x * x)) + 1e-12)
 
 
-class Denoiser:
-    """DeepFilterNet3, torchDF streaming export: raw 480-sample hops in and out."""
+DEVICES = {
+    "cpu": "onnxruntime on CPU (default, fewest dependencies)",
+    "ov-cpu": "OpenVINO on CPU",
+    "gpu": "OpenVINO on the Intel integrated GPU",
+    "npu": "OpenVINO on the Intel NPU",
+}
 
-    def __init__(self, atten_lim_db: float = 0.0):
+
+def static_model_path() -> Path:
+    """NPU-friendly copy of the model (see static_model.py), built on first use."""
+    import static_model
+    dst = MODEL_PATH.with_name("denoiser_static.onnx")
+    stamp = dst.with_suffix(".src-sha256")
+    if not (dst.exists() and stamp.exists() and stamp.read_text() == MODEL_SHA256):
+        print("Building static model for OpenVINO (one-off, a few seconds)...")
+        static_model.build(MODEL_PATH, dst)
+        diff = static_model.verify(MODEL_PATH, dst, seconds=2)
+        if diff > 1e-3:
+            dst.unlink()
+            raise RuntimeError(f"static model differs from the original (max diff {diff:.2e})")
+        stamp.write_text(MODEL_SHA256)
+    return dst
+
+
+class Denoiser:
+    """DeepFilterNet3, torchDF streaming export: raw 480-sample hops in and out.
+
+    device: "cpu" (onnxruntime) or "ov-cpu" / "gpu" / "npu" (OpenVINO, static model).
+    If an OpenVINO device can't load the model it falls back to "cpu" and says why.
+    """
+
+    def __init__(self, atten_lim_db: float = 0.0, device: str = "cpu", quiet: bool = False):
         ensure_model()
+        self.device = device
+        self.last_ms = 0.0
+        if device != "cpu":
+            try:
+                self._init_openvino(device)
+            except Exception as e:  # noqa: BLE001
+                if not quiet:
+                    print(f"Could not use {device} ({str(e).splitlines()[0][:200]}); "
+                          f"falling back to cpu.")
+                self.device = "cpu"
+        if self.device == "cpu":
+            self._init_ort()
+        self.set_atten_lim(atten_lim_db)
+
+    def _init_ort(self):
         o = ort.SessionOptions()
         o.intra_op_num_threads = 1
         o.inter_op_num_threads = 1
@@ -116,16 +161,42 @@ class Denoiser:
         self.sess = ort.InferenceSession(str(MODEL_PATH), o, providers=["CPUExecutionProvider"])
         n_state = self.sess.get_inputs()[1].shape[0]
         self.state = np.zeros(n_state, np.float32)  # graph initialises its norm states from zeros
-        self.set_atten_lim(atten_lim_db)
-        self.last_ms = 0.0
+        self.static = False
+
+    def _init_openvino(self, device: str):
+        import openvino as ov
+        import static_model
+        core = ov.Core()
+        ov_dev = {"ov-cpu": "CPU", "gpu": "GPU", "npu": "NPU"}[device]
+        if ov_dev not in core.available_devices:
+            raise RuntimeError(f"OpenVINO sees no {ov_dev} (devices: {core.available_devices}); "
+                               f"on Windows update the Intel {ov_dev} driver")
+        cache = MODEL_PATH.parent / "ov_cache"  # NPU/GPU compiles are slow; cache the blob
+        cfg = {"PERFORMANCE_HINT": "LATENCY", "CACHE_DIR": str(cache)}
+        if ov_dev == "CPU":
+            cfg["INFERENCE_NUM_THREADS"] = 1
+        compiled = core.compile_model(str(static_model_path()), ov_dev, cfg)
+        self.req = compiled.create_infer_request()
+        n_state = compiled.input("states").get_partial_shape()[0].get_length()
+        self.state = static_model.initial_state(n_state)
+        self.static = True
 
     def set_atten_lim(self, db: float) -> None:
-        self.lim = np.array(abs(db), np.float32)
+        db = abs(db)
+        if self.static and db == 0:
+            import static_model
+            db = static_model.STATIC_UNLIMITED_DB  # static graph always applies the limit
+        self.lim = np.array(db, np.float32)
 
     def process(self, frame: np.ndarray) -> np.ndarray:
         t = time.perf_counter()
-        y, self.state, _lsnr = self.sess.run(
-            None, {"input_frame": frame, "states": self.state, "atten_lim_db": self.lim})
+        if self.static:
+            self.req.infer({"input_frame": frame, "states": self.state, "atten_lim_db": self.lim})
+            y = self.req.get_output_tensor(0).data.copy()
+            self.state = self.req.get_output_tensor(1).data.copy()  # output buffer is reused
+        else:
+            y, self.state, _lsnr = self.sess.run(
+                None, {"input_frame": frame, "states": self.state, "atten_lim_db": self.lim})
         self.last_ms = (time.perf_counter() - t) * 1000
         return y
 
@@ -174,7 +245,7 @@ def make_gate(cfg: dict) -> Gate:
 
 def process_offline(x: np.ndarray, cfg: dict, gate: bool = True):
     """Run a whole signal through denoiser (+gate). Returns (output, per-hop dB after denoise)."""
-    dn = Denoiser(cfg["atten_lim_db"])
+    dn = Denoiser(cfg["atten_lim_db"], cfg["device"])
     g = make_gate(cfg)
     g.enabled = gate and cfg["gate"]
     n = len(x) // HOP
@@ -313,7 +384,7 @@ class Ring:
 class Engine:
     def __init__(self, cfg: dict):
         self.cfg = cfg
-        self.dn = Denoiser(cfg["atten_lim_db"])
+        self.dn = Denoiser(cfg["atten_lim_db"], cfg["device"])
         self.gate = make_gate(cfg)
         self.bypass = False
         self.q: queue.Queue[np.ndarray] = queue.Queue(maxsize=100)
@@ -359,6 +430,7 @@ class Engine:
         outs = [find_device(self.cfg["output"], "output")]
         if self.cfg.get("monitor"):
             outs.append(find_device(self.cfg["monitor"], "output"))
+        print(f"Model:   DeepFilterNet3 on {self.dn.device}")
         print(f"Mic:     {device_name(in_dev, 'input')}")
         for i, o in enumerate(outs):
             print(f"{'Output' if i == 0 else 'Monitor'}:  {device_name(o, 'output')}")
@@ -510,6 +582,50 @@ def cmd_file(args, cfg):
     print(f"Wrote {args.out}")
 
 
+def cmd_bench(args, cfg):
+    """Time each backend on the same audio and check it matches onnxruntime's output."""
+    rng = np.random.default_rng(0)
+    n = int(args.seconds * 100)
+    t = np.arange(n * HOP) / SR
+    # speech-ish bursts in noise, so the model does real work
+    x = (0.1 * np.sin(2 * np.pi * 180 * t) * np.sin(2 * np.pi * 3 * t) ** 2
+         * (np.sin(2 * np.pi * 0.4 * t) > 0) + 0.02 * rng.standard_normal(len(t))).astype(np.float32)
+    ref = None
+    rows = []
+    for dev, desc in DEVICES.items():
+        t0 = time.perf_counter()
+        dn = Denoiser(0.0, dev, quiet=True)
+        load_s = time.perf_counter() - t0
+        if dn.device != dev:
+            rows.append((dev, desc, "not available", "", "", "", ""))
+            continue
+        for i in range(30):  # warm-up
+            dn.process(x[i * HOP:(i + 1) * HOP])
+        dn = Denoiser(0.0, dev, quiet=True)  # fresh state for the comparison
+        wall, cpu, out = [], [], []
+        for i in range(n):
+            f = x[i * HOP:(i + 1) * HOP]
+            w0, c0 = time.perf_counter(), time.process_time()
+            out.append(dn.process(f))
+            wall.append(time.perf_counter() - w0)
+            cpu.append(time.process_time() - c0)
+        y = np.concatenate(out)
+        if ref is None:
+            ref = y
+        diff = float(np.abs(y - ref).max())
+        wall_ms, cpu_ms = np.array(wall) * 1000, np.array(cpu) * 1000
+        rows.append((dev, desc, f"{load_s:5.1f}s", f"{np.median(wall_ms):5.2f}",
+                     f"{np.percentile(wall_ms, 99):5.2f}", f"{cpu_ms.mean():5.2f}", f"{diff:.1e}"))
+    print(f"\n{n} hops of 10 ms. Budget is 10 ms per hop; under ~5 ms at p99 is comfortable.")
+    print("'cpu ms' is CPU time this process burned per hop (lower = less battery/heat).\n")
+    hdr = ("device", "load", "median ms", "p99 ms", "cpu ms", "max diff")
+    print(f"{hdr[0]:7} {hdr[1]:>6} {hdr[2]:>10} {hdr[3]:>7} {hdr[4]:>7} {hdr[5]:>9}")
+    for dev, desc, load, med, p99, cpu_ms, diff in rows:
+        print(f"{dev:7} {load:>6} {med:>10} {p99:>7} {cpu_ms:>7} {diff:>9}   {desc}")
+    print("\n'max diff' compares against onnxruntime; anything under ~1e-3 is inaudible.")
+    print("Pick one with:  python mic_denoise.py --device <name> run")
+
+
 # ---------------------------------------------------------------- CLI
 
 def main():
@@ -520,11 +636,15 @@ def main():
     p.add_argument("--no-monitor", action="store_true", help="clear a saved --monitor")
     p.add_argument("--atten-lim", type=float, dest="atten_lim_db",
                    help="max noise reduction in dB (0 = unlimited, 15 = more natural)")
+    p.add_argument("--device", choices=list(DEVICES),
+                   help="where the model runs; `bench` shows which is best")
     p.add_argument("--gate", choices=["on", "off"])
     p.add_argument("--gate-threshold", type=float, dest="gate_threshold_db")
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("list")
     sub.add_parser("run")
+    b = sub.add_parser("bench")
+    b.add_argument("--seconds", type=float, default=10)
     t = sub.add_parser("test")
     t.add_argument("--seconds", type=float, default=10)
     t.add_argument("--no-play", action="store_true")
@@ -538,7 +658,7 @@ def main():
 
     cfg = load_config()
     changed = False
-    for k in ("input", "output", "monitor", "atten_lim_db", "gate_threshold_db"):
+    for k in ("input", "output", "monitor", "atten_lim_db", "device", "gate_threshold_db"):
         v = getattr(args, k)
         if v is not None:
             cfg[k] = v
@@ -553,7 +673,7 @@ def main():
         save_config(cfg)
 
     {"list": cmd_list, "run": cmd_run, "test": cmd_test,
-     "calibrate": cmd_calibrate, "file": cmd_file}[args.cmd](args, cfg)
+     "calibrate": cmd_calibrate, "file": cmd_file, "bench": cmd_bench}[args.cmd](args, cfg)
 
 
 if __name__ == "__main__":

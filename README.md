@@ -11,7 +11,8 @@ AirPods mic ──► DeepFilterNet3 ──► voice gate ──► VB-Cable "CA
  upsamples to 48k)   speech noise)     people's voices)
 ```
 
-CPU use is about 2 ms per 10 ms of audio on one core. Added delay is roughly 40–60 ms.
+CPU use is about 2 ms per 10 ms of audio on one core, and it can run on the Intel NPU
+instead (see below). Added delay is roughly 40–60 ms.
 
 ## One-time setup (Windows)
 
@@ -62,6 +63,29 @@ size, and how long the model takes per 10 ms of audio.
 ### Hearing yourself
 `--monitor "AirPods"` also plays the cleaned signal into your AirPods. Use it briefly to
 check how you sound; leave it off on calls (`--no-monitor`).
+
+## Running on the NPU (or GPU)
+
+```
+python mic_denoise.py bench                 # times cpu / ov-cpu / gpu / npu on this machine
+python mic_denoise.py --device npu run      # saved; later runs use it automatically
+```
+
+`bench` reports, for each device, the time per 10 ms of audio, the CPU time used per hop
+(how much the CPU still works, i.e. battery and heat), and the largest difference from the
+default output (under 1e-3 is inaudible). A device that isn't usable shows *not available*.
+If `run` can't load the chosen device it says why and falls back to `cpu`.
+
+- The first `npu`/`gpu` run compiles the model, which can take 10–60 s. The result is
+  cached in `models/ov_cache`, so later starts are quick.
+- OpenVINO needs the Intel NPU driver. If `bench` reports no NPU, update it through Dell
+  Command Update or Intel's driver page.
+- These devices use `models/denoiser_static.onnx`, built automatically from the downloaded
+  model by `static_model.py` and checked against it. It is the same network with the
+  first-frame check, the `If` and the sequence ops removed, because the NPU needs a graph
+  with fixed shapes and no branches.
+- Pick whichever device has the lowest `cpu ms` and a p99 comfortably under 10 ms. The
+  model is so small that the NPU mainly saves power; the audio quality is the same everywhere.
 
 ## Tuning
 
