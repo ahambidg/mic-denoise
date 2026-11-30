@@ -116,3 +116,9 @@ If `run` can't load the chosen device it says why and falls back to `cpu`.
   <https://github.com/Rikorose/DeepFilterNet>
 - Streaming ONNX export: torchDF by grazder, <https://github.com/grazder/DeepFilterNet/tree/torchDF_main/torchDF>
 - Hosted model file: <https://huggingface.co/kimtos-labs/denoiser-dfn3> (Apache-2.0)
+
+## License
+
+The code in this repository is MIT-licensed (see [LICENSE](LICENSE)). The model file is not
+part of this repository: it is downloaded on first run and keeps its own licence
+(DeepFilterNet3 is MIT/Apache-2.0; the hosted ONNX export is Apache-2.0).
