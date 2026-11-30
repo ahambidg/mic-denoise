@@ -294,11 +294,22 @@ def preferred_hostapi() -> int | None:
 
 
 def find_device(name: str | None, kind: str) -> int | None:
-    """Pick a device by case-insensitive substring, preferring WASAPI on Windows."""
-    if not name:
-        return None  # PortAudio default
+    """Pick a device by case-insensitive substring, preferring WASAPI on Windows.
+
+    With no name, returns the default device. On Windows that must be WASAPI's own default:
+    PortAudio's global default is the MME device, which rejects the WASAPI stream settings
+    (PaErrorCode -9984 "Incompatible host API specific stream info", issue #1).
+    """
     key = "max_input_channels" if kind == "input" else "max_output_channels"
     api = preferred_hostapi()
+    if not name:
+        if api is None:
+            return None  # PortAudio default
+        idx = sd().query_hostapis(api)[f"default_{kind}_device"]
+        if idx < 0:
+            sys.exit(f"Windows reports no default {kind} device. Pass --{'input' if kind == 'input' else 'output'} "
+                     f"with a name from `python mic_denoise.py list`.")
+        return idx
     devs = sd().query_devices()
     matches = [i for i, d in enumerate(devs)
                if d[key] > 0 and name.lower() in d["name"].lower()
@@ -311,10 +322,13 @@ def find_device(name: str | None, kind: str) -> int | None:
     return matches[0]
 
 
-def stream_kwargs() -> dict:
+def stream_kwargs(device: int | None) -> dict:
     # Shared-mode WASAPI only opens at the device's own rate unless auto_convert is on;
     # with it, Windows resamples the 16 kHz AirPods hands-free mic to 48 kHz for us.
-    if IS_WINDOWS and preferred_hostapi() is not None:
+    # Only valid on a WASAPI device; any other host API rejects it (issue #1).
+    api = preferred_hostapi()
+    if IS_WINDOWS and api is not None and device is not None \
+            and sd().query_devices(device)["hostapi"] == api:
         return {"extra_settings": sd().WasapiSettings(auto_convert=True)}
     return {}
 
@@ -425,7 +439,6 @@ class Engine:
 
     def start(self):
         s = sd()
-        kw = stream_kwargs()
         in_dev = find_device(self.cfg["input"], "input")
         outs = [find_device(self.cfg["output"], "output")]
         if self.cfg.get("monitor"):
@@ -438,10 +451,12 @@ class Engine:
             ring = Ring(self.cfg["buffer_ms"])
             self.sinks.append(ring)
             st = s.OutputStream(device=o, samplerate=SR, channels=1, dtype="float32",
-                                blocksize=HOP, latency="low", callback=self._out_cb_for(ring), **kw)
+                                blocksize=HOP, latency="low", callback=self._out_cb_for(ring),
+                                **stream_kwargs(o))
             self.streams.append(st)
         self.streams.append(s.InputStream(device=in_dev, samplerate=SR, channels=1, dtype="float32",
-                                          blocksize=HOP, latency="low", callback=self._in_cb, **kw))
+                                          blocksize=HOP, latency="low", callback=self._in_cb,
+                                          **stream_kwargs(in_dev)))
         threading.Thread(target=self._worker, daemon=True).start()
         for st in self.streams:
             st.start()
@@ -518,7 +533,7 @@ def record(cfg, seconds: float, prompt: str) -> np.ndarray:
     input(f"{prompt}\n  Press Enter to start ({seconds:.0f} s, mic: {device_name(dev, 'input')}) ")
     print("  Recording...", end="", flush=True)
     x = s.rec(int(seconds * SR), samplerate=SR, channels=1, dtype="float32", device=dev,
-              **stream_kwargs())
+              **stream_kwargs(dev))
     s.wait()
     print(" done.")
     return x[:, 0]
@@ -528,7 +543,7 @@ def play(x: np.ndarray, cfg, label: str):
     s = sd()
     dev = find_device(cfg.get("monitor"), "output")
     print(f"  Playing {label} on {device_name(dev, 'output')} ...")
-    s.play(x, SR, device=dev, **stream_kwargs())
+    s.play(x, SR, device=dev, **stream_kwargs(dev))
     s.wait()
 
 
