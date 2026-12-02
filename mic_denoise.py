@@ -591,6 +591,9 @@ def cmd_test(args, cfg):
         play(y, cfg, "CLEAN (what Teams would hear)")
 
 
+MAX_GATE_BELOW_VOICE_DB = 30.0  # calibrate never sets the gate lower than this under your voice
+
+
 def cmd_calibrate(args, cfg):
     print("Calibration: two short recordings.\n")
     amb = record(cfg, args.seconds,
@@ -610,6 +613,13 @@ def cmd_calibrate(args, cfg):
     print(f"  Gap:                               {gap:6.1f} dB")
     if gap >= 6:
         thr = office + gap * 0.4  # nearer the office level so your quiet syllables still open it
+        if thr < you - MAX_GATE_BELOW_VOICE_DB:
+            # Denoising left the office near-silent (e.g. -119 dB): the rule above would put
+            # the gate ~85 dB below your voice, where anything opens it. Keep it in range.
+            thr = you - MAX_GATE_BELOW_VOICE_DB
+            print(f"  The office was almost silent after denoising, so the gate is set "
+                  f"{MAX_GATE_BELOW_VOICE_DB:.0f} dB below your voice.\n"
+                  f"  Recalibrate while colleagues are talking for a threshold that blocks them.")
         print(f"  -> gate threshold {thr:.1f} dB")
     else:
         thr = office + 2
