@@ -608,9 +608,20 @@ def cmd_calibrate(args, cfg):
     gap = you - office
     if not np.isfinite([office, you]).all():  # belt and braces; process_offline checks too
         sys.exit("\n  The model returned invalid numbers (NaN), so nothing was saved.")
-    print(f"\n  Office after denoise (loudest 2%): {office:6.1f} dB")
-    print(f"  Your voice (typical):              {you:6.1f} dB")
-    print(f"  Gap:                               {gap:6.1f} dB")
+    # the same statistics on the raw mic signal, to tell "the mic never heard it" apart from
+    # "DeepFilterNet removed it"
+    hop_db = lambda x: np.array([dbfs(x[i:i + HOP]) for i in range(0, len(x) - HOP + 1, HOP)])[50:]
+    office_raw = float(np.percentile(hop_db(amb), 98))
+    you_raw = float(np.percentile(hop_db(voice), 60))
+    print(f"\n  {'':22}{'mic (raw)':>11}{'after denoise':>15}")
+    print(f"  {'Office (loudest 2%):':22}{office_raw:8.1f} dB{office:12.1f} dB")
+    print(f"  {'Your voice (typical):':22}{you_raw:8.1f} dB{you:12.1f} dB")
+    print(f"  {'Gap:':22}{you_raw - office_raw:8.1f} dB{gap:12.1f} dB")
+    if you_raw - office_raw >= 25:
+        print("  The mic barely heard the office (25+ dB below your voice before any processing):\n"
+              "  the headset's own call processing, or distance, is already keeping it out.")
+    elif office_raw - office >= 20:
+        print(f"  The mic heard the office, and DeepFilterNet removed {office_raw - office:.0f} dB of it.")
     if gap >= 6:
         thr = office + gap * 0.4  # nearer the office level so your quiet syllables still open it
         if thr < you - MAX_GATE_BELOW_VOICE_DB:
