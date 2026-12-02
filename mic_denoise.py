@@ -67,6 +67,10 @@ def load_config() -> dict:
     cfg = dict(DEFAULTS)
     if CONFIG_PATH.exists():
         cfg.update(json.loads(CONFIG_PATH.read_text()))
+    for k in ("gate_threshold_db", "atten_lim_db", "gate_floor_db"):
+        if not isinstance(cfg.get(k), (int, float)) or not np.isfinite(cfg[k]):
+            print(f"config.json has an invalid {k} ({cfg.get(k)!r}); using {DEFAULTS[k]}.")
+            cfg[k] = DEFAULTS[k]
     return cfg
 
 
@@ -118,15 +122,21 @@ def static_model_path() -> Path:
     import static_model
     dst = MODEL_PATH.with_name("denoiser_static.onnx")
     stamp = dst.with_suffix(".src-sha256")
-    if not (dst.exists() and stamp.exists() and stamp.read_text() == MODEL_SHA256):
+    want = f"{MODEL_SHA256} {static_model.REWRITE_VERSION}"
+    if not (dst.exists() and stamp.exists() and stamp.read_text() == want):
         print("Building static model for OpenVINO (one-off, a few seconds)...")
         static_model.build(MODEL_PATH, dst)
         diff = static_model.verify(MODEL_PATH, dst, seconds=2)
         if diff > 1e-3:
             dst.unlink()
             raise RuntimeError(f"static model differs from the original (max diff {diff:.2e})")
-        stamp.write_text(MODEL_SHA256)
+        stamp.write_text(want)
     return dst
+
+
+def static_model_initial(n_state: int) -> np.ndarray:
+    import static_model
+    return static_model.initial_state(n_state)
 
 
 class Denoiser:
@@ -163,6 +173,8 @@ class Denoiser:
         self.state = np.zeros(n_state, np.float32)  # graph initialises its norm states from zeros
         self.static = False
 
+    nan_resets = 0  # times the model produced NaN/inf and its state was reset
+
     def _init_openvino(self, device: str):
         import openvino as ov
         import static_model
@@ -178,7 +190,9 @@ class Denoiser:
         compiled = core.compile_model(str(static_model_path()), ov_dev, cfg)
         self.req = compiled.create_infer_request()
         n_state = compiled.input("states").get_partial_shape()[0].get_length()
+        self.n_state = n_state
         self.state = static_model.initial_state(n_state)
+        self.out_gain = 1.0 / static_model.FP16_SAFE_GAIN  # see static_model.py (7)
         self.static = True
 
     def set_atten_lim(self, db: float) -> None:
@@ -192,12 +206,19 @@ class Denoiser:
         t = time.perf_counter()
         if self.static:
             self.req.infer({"input_frame": frame, "states": self.state, "atten_lim_db": self.lim})
-            y = self.req.get_output_tensor(0).data.copy()
-            self.state = self.req.get_output_tensor(1).data.copy()  # output buffer is reused
+            y = self.req.get_output_tensor(0).data * self.out_gain
+            new_state = self.req.get_output_tensor(1).data.copy()  # output buffer is reused
         else:
-            y, self.state, _lsnr = self.sess.run(
+            y, new_state, _lsnr = self.sess.run(
                 None, {"input_frame": frame, "states": self.state, "atten_lim_db": self.lim})
         self.last_ms = (time.perf_counter() - t) * 1000
+        if not (np.isfinite(y).all() and np.isfinite(new_state).all()):
+            # Never let NaN reach the output or stick in the recurrent state (issue #2).
+            self.nan_resets += 1
+            self.state = (static_model_initial(self.n_state) if self.static
+                          else np.zeros_like(self.state))
+            return np.zeros_like(frame)
+        self.state = new_state
         return y
 
 
@@ -255,6 +276,11 @@ def process_offline(x: np.ndarray, cfg: dict, gate: bool = True):
         y = dn.process(np.ascontiguousarray(x[i * HOP:(i + 1) * HOP], dtype=np.float32))
         levels[i] = dbfs(y)
         out[i * HOP:(i + 1) * HOP] = g.process(y)
+    if dn.nan_resets:
+        # results would be partly silence; never save a calibration or file from them
+        sys.exit(f"The model on {dn.device!r} returned invalid numbers (NaN) {dn.nan_resets} "
+                 f"times, so this result can't be used.\nRun `python mic_denoise.py bench` and "
+                 f"choose a --device that doesn't show NaN.")
     return out, levels
 
 
@@ -316,9 +342,13 @@ def find_device(name: str | None, kind: str) -> int | None:
                and (api is None or d["hostapi"] == api)]
     if not matches:
         sys.exit(f"No {kind} device matching {name!r}. Run `python mic_denoise.py list`.")
+    exact = [i for i in matches if devs[i]["name"].lower() == name.lower()]
+    # "Cable" matches both "CABLE Input (...)" and "CABLE In 16ch (...)": take the shortest
+    matches = exact or sorted(matches, key=lambda i: len(devs[i]["name"]))
     if len(matches) > 1:
         names = ", ".join(repr(devs[i]["name"]) for i in matches)
-        print(f"Note: {len(matches)} {kind} devices match {name!r} ({names}); using the first.")
+        print(f"Note: {len(matches)} {kind} devices match {name!r} ({names}); "
+              f"using {devs[matches[0]]['name']!r}.")
     return matches[0]
 
 
@@ -474,7 +504,8 @@ class Engine:
         return (f"in {self.in_db:6.1f} dB | out {self.out_db:6.1f} dB | gate {gate} "
                 f"thr {g.threshold_db:5.1f} | {'BYPASS' if self.bypass else 'clean '} | "
                 f"buf {ring.ms():3.0f}ms | dfn {self.dn.last_ms:4.1f}ms | "
-                f"xruns {ring.underruns + ring.drops + self.in_overflows}")
+                f"xruns {ring.underruns + ring.drops + self.in_overflows}"
+                + (f" | NaN resets {self.dn.nan_resets}" if self.dn.nan_resets else ""))
 
 
 def key_reader():
@@ -572,6 +603,8 @@ def cmd_calibrate(args, cfg):
     office = float(np.percentile(amb_db, 98))   # loudest bits of other people
     you = float(np.percentile(voice_db, 60))    # a typical frame of you speaking
     gap = you - office
+    if not np.isfinite([office, you]).all():  # belt and braces; process_offline checks too
+        sys.exit("\n  The model returned invalid numbers (NaN), so nothing was saved.")
     print(f"\n  Office after denoise (loudest 2%): {office:6.1f} dB")
     print(f"  Your voice (typical):              {you:6.1f} dB")
     print(f"  Gap:                               {gap:6.1f} dB")
@@ -629,8 +662,9 @@ def cmd_bench(args, cfg):
             ref = y
         diff = float(np.abs(y - ref).max())
         wall_ms, cpu_ms = np.array(wall) * 1000, np.array(cpu) * 1000
+        verdict = f"{diff:.1e}" if not dn.nan_resets else f"NaN x{dn.nan_resets}"
         rows.append((dev, desc, f"{load_s:5.1f}s", f"{np.median(wall_ms):5.2f}",
-                     f"{np.percentile(wall_ms, 99):5.2f}", f"{cpu_ms.mean():5.2f}", f"{diff:.1e}"))
+                     f"{np.percentile(wall_ms, 99):5.2f}", f"{cpu_ms.mean():5.2f}", verdict))
     print(f"\n{n} hops of 10 ms. Budget is 10 ms per hop; under ~5 ms at p99 is comfortable.")
     print("'cpu ms' is CPU time this process burned per hop (lower = less battery/heat).\n")
     hdr = ("device", "load", "median ms", "p99 ms", "cpu ms", "max diff")
@@ -658,7 +692,7 @@ def main():
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("list")
     sub.add_parser("run")
-    b = sub.add_parser("bench")
+    b = sub.add_parser("bench", aliases=["benchmark"])
     b.add_argument("--seconds", type=float, default=10)
     t = sub.add_parser("test")
     t.add_argument("--seconds", type=float, default=10)
@@ -688,7 +722,8 @@ def main():
         save_config(cfg)
 
     {"list": cmd_list, "run": cmd_run, "test": cmd_test,
-     "calibrate": cmd_calibrate, "file": cmd_file, "bench": cmd_bench}[args.cmd](args, cfg)
+     "calibrate": cmd_calibrate, "file": cmd_file, "bench": cmd_bench,
+     "benchmark": cmd_bench}[args.cmd](args, cfg)
 
 
 if __name__ == "__main__":

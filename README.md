@@ -81,11 +81,32 @@ If `run` can't load the chosen device it says why and falls back to `cpu`.
 - OpenVINO needs the Intel NPU driver. If `bench` reports no NPU, update it through Dell
   Command Update or Intel's driver page.
 - These devices use `models/denoiser_static.onnx`, built automatically from the downloaded
-  model by `static_model.py` and checked against it. It is the same network with the
-  first-frame check, the `If` and the sequence ops removed, because the NPU needs a graph
-  with fixed shapes and no branches.
+  model by `static_model.py` and checked against it (it is rebuilt whenever that rewrite
+  changes). It is the same network, changed in two ways:
+  - **Static:** the first-frame check, the `If` and the sequence ops are removed, because
+    the NPU needs a graph with fixed shapes and no branches.
+  - **Float16-safe:** the NPU computes in float16. The original model's spectrum values are
+    so small that they flush to zero there, and the result was NaN, i.e. silence (issue #2).
+    The rewrite runs the spectral path 256× larger and compensates exactly, so float32
+    output matches the original to ~1e-5.
 - Pick whichever device has the lowest `cpu ms` and a p99 comfortably under 10 ms. The
-  model is so small that the NPU mainly saves power; the audio quality is the same everywhere.
+  model is so small that the NPU mainly saves power. Float16 rounding makes the NPU's
+  output differ very slightly from the CPU's (`max diff` around 1e-3); that is inaudible.
+- If a device ever shows `NaN` in `bench`, or `NaN resets` appears on the status line,
+  use another `--device` and open an issue with the output.
+
+### Testing without an NPU
+
+`tools/fp16_emulate.py` rewrites a model so that it rounds every tensor to float16 with
+flush-to-zero on the CPU, and `tools/fp16_check.py` compares it with the original on
+quiet, normal and clipping speech (it needs `samples/noisy_snr0.wav` from the DeepFilterNet
+repo's `assets/`):
+
+```
+python static_model.py
+python tools/fp16_emulate.py models/denoiser_static.onnx
+python tools/fp16_check.py models/denoiser_static.fp16emu.onnx --safe
+```
 
 ## Tuning
 
